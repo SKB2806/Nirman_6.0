@@ -55,3 +55,4 @@ data/feedback.jsonl
 
 # Logs
 *.log
+backend/artifacts/experimental_ml/
