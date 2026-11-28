@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import PARQUET_PATH, TARGET_FAULTS
 from app.routes import router as api_v1_router
 from app.services.predictor import DEFAULT_ARTIFACTS_DIR, PredictorService
+from app.services.experimental_ml_service import ExperimentalMLService
 from app.services.tep_loader import load_tep_parquet, split_episodes
 
 logger = logging.getLogger(__name__)
@@ -21,13 +22,44 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Preload ML artifacts, TreeSHAP explainer, and unseen test episodes at startup."""
+    """Preload ML artifacts and TEP test episodes at startup."""
 
+    # ---------------------------------------------------------
+    # 1. Load the existing production predictor
+    # ---------------------------------------------------------
     predictor = PredictorService()
 
+    # ---------------------------------------------------------
+    # 2. Load the experimental ML models
+    # ---------------------------------------------------------
+    experimental_ml = None
+
+    try:
+        experimental_ml = ExperimentalMLService()
+
+        logger.info(
+            "Experimental ML models loaded successfully: %s",
+            experimental_ml.get_status()["models"],
+        )
+
+    except Exception:
+        logger.exception(
+            "Experimental ML models unavailable. "
+            "Production PredictorService will continue normally."
+        )
+
+    # ---------------------------------------------------------
+    # 3. Initialize TEP simulation data
+    # ---------------------------------------------------------
     test_df: pd.DataFrame | None = None
-    test_episodes_by_fault: dict[int, list[pd.DataFrame]] = defaultdict(list)
-    natural_normal_prefix_by_ep_id: dict[int, pd.DataFrame] = {}
+
+    test_episodes_by_fault: dict[
+        int, list[pd.DataFrame]
+    ] = defaultdict(list)
+
+    natural_normal_prefix_by_ep_id: dict[
+        int, pd.DataFrame
+    ] = {}
 
     try:
         df = load_tep_parquet(
@@ -45,19 +77,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Group test episodes by fault status.
         for _, ep_df in test_df.groupby("episode_id", sort=True):
             fault_status = int(ep_df["STATUS"].iloc[0])
+
             test_episodes_by_fault[fault_status].append(
                 ep_df.reset_index(drop=True)
             )
 
-        # Precompute up to 100 contiguous preceding normal-operation rows
-        # for each test fault episode.
+        # Precompute up to 100 contiguous preceding normal-operation
+        # rows for each test fault episode.
         test_ep_ids = set(
-            int(ep_id) for ep_id in test_df["episode_id"].unique()
+            int(ep_id)
+            for ep_id in test_df["episode_id"].unique()
         )
 
         prev_ep_df: pd.DataFrame | None = None
 
-        for ep_id_val, full_ep_df in df.groupby("episode_id", sort=True):
+        for ep_id_val, full_ep_df in df.groupby(
+            "episode_id",
+            sort=True,
+        ):
             ep_int = int(ep_id_val)
             ep_status = int(full_ep_df["STATUS"].iloc[0])
 
@@ -72,26 +109,41 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 )
 
             prev_ep_df = full_ep_df
+
     except FileNotFoundError as exc:
         logger.warning(
-            "TEP parquet dataset not found (%s); starting without TEP simulation episodes.",
+            "TEP parquet dataset not found (%s); "
+            "starting without TEP simulation episodes.",
             exc,
         )
+
         test_df = None
         test_episodes_by_fault = defaultdict(list)
         natural_normal_prefix_by_ep_id = {}
 
-    # Store preloaded resources in application state.
+    # ---------------------------------------------------------
+    # 4. Store preloaded resources in application state
+    # ---------------------------------------------------------
     app.state.predictor = predictor
+    app.state.experimental_ml = experimental_ml
+
     app.state.test_df = test_df
-    app.state.test_episodes_by_fault = dict(test_episodes_by_fault)
+
+    app.state.test_episodes_by_fault = dict(
+        test_episodes_by_fault
+    )
+
     app.state.natural_normal_prefix_by_ep_id = (
         natural_normal_prefix_by_ep_id
     )
 
-    # Configure default application paths.
+    # ---------------------------------------------------------
+    # 5. Configure application paths
+    # ---------------------------------------------------------
     if not getattr(app.state, "feedback_log_path", None):
-        app.state.feedback_log_path = Path("data/feedback.jsonl")
+        app.state.feedback_log_path = Path(
+            "data/feedback.jsonl"
+        )
 
     if not getattr(app.state, "tep_artifacts_dir", None):
         app.state.tep_artifacts_dir = DEFAULT_ARTIFACTS_DIR
@@ -101,13 +153,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             DEFAULT_ARTIFACTS_DIR / "plants"
         )
 
+    logger.info("AlarmSense backend startup completed.")
+
     yield
 
-    # Release application state during shutdown.
+    # ---------------------------------------------------------
+    # 6. Release application state during shutdown
+    # ---------------------------------------------------------
     app.state.predictor = None
+    app.state.experimental_ml = None
+
     app.state.test_df = None
     app.state.test_episodes_by_fault = {}
     app.state.natural_normal_prefix_by_ep_id = {}
+
+    logger.info("AlarmSense backend shutdown completed.")
 
 
 def create_app() -> FastAPI:
@@ -116,8 +176,10 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title="AlarmSense API",
         description=(
-            "ISA-18.2 Alarm Flood Consolidation, XGBoost Root-Cause Diagnosis, "
-            "and TreeSHAP Explainability API for the Tennessee Eastman Process."
+            "ISA-18.2 Alarm Flood Consolidation, "
+            "XGBoost Root-Cause Diagnosis, "
+            "and TreeSHAP Explainability API "
+            "for the Tennessee Eastman Process."
         ),
         version="1.0.0",
         lifespan=lifespan,
@@ -137,6 +199,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    # Register API v1 routes.
     application.include_router(
         api_v1_router,
         prefix="/api/v1",

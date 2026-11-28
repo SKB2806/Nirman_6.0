@@ -62,10 +62,17 @@ from training.retrain_custom import train_custom_plant_csv, validate_plant_id
 router = APIRouter(tags=["AlarmSense API v1"])
 
 
+# ============================================================
+# SERVICE HELPERS
+# ============================================================
+
 def _get_predictor(request: Request) -> PredictorService:
     """Retrieve preloaded PredictorService from application state."""
+
     predictor: PredictorService | None = getattr(
-        request.app.state, "predictor", None
+        request.app.state,
+        "predictor",
+        None,
     )
 
     if predictor is None:
@@ -75,6 +82,24 @@ def _get_predictor(request: Request) -> PredictorService:
         )
 
     return predictor
+
+
+def _get_experimental_ml(request: Request):
+    """Retrieve preloaded experimental ML models from application state."""
+
+    experimental_ml = getattr(
+        request.app.state,
+        "experimental_ml",
+        None,
+    )
+
+    if experimental_ml is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Experimental ML models are not initialized.",
+        )
+
+    return experimental_ml
 
 
 def _resolve_fault_context(
@@ -134,6 +159,10 @@ def _resolve_fault_context(
     )
 
 
+# ============================================================
+# EXISTING DIAGNOSIS PIPELINE
+# ============================================================
+
 def _run_full_analysis(
     window_df: pd.DataFrame,
     predictor: PredictorService,
@@ -184,7 +213,6 @@ def _run_full_analysis(
         ]
     )
 
-    # Remove duplicates while preserving priority order.
     candidate_sensors = list(dict.fromkeys(candidate_sensors))
 
     causal_links = compute_causal_links(
@@ -221,18 +249,26 @@ def _run_full_analysis(
     }
 
 
+# ============================================================
+# HEALTH AND FAULT CATALOG
+# ============================================================
+
 @router.get("/health", response_model=HealthResponse)
 def health_check(request: Request) -> HealthResponse:
     """Return service readiness, active plant model status, and supported fault classes."""
 
     predictor: PredictorService | None = getattr(
-        request.app.state, "predictor", None
+        request.app.state,
+        "predictor",
+        None,
     )
 
     model_loaded = predictor is not None
+
     episodes_by_fault = (
         getattr(request.app.state, "test_episodes_by_fault", None) or {}
     )
+
     simulation_ready = bool(episodes_by_fault)
 
     classes = (
@@ -287,6 +323,10 @@ def list_faults() -> FaultCatalogResponse:
         faults=items,
     )
 
+
+# ============================================================
+# SIMULATION HELPERS
+# ============================================================
 
 def _build_normal_prefix(
     ep_id: int,
@@ -416,7 +456,6 @@ def _apply_probability_smoothing(
         4,
     )
 
-    # Build top causes using the active plant's fault labels.
     top_causes = []
 
     for idx in sorted_indices[:3]:
@@ -470,7 +509,6 @@ def _apply_probability_smoothing(
 
         analysis["recommended_actions"] = recommended_actions
 
-        # Refresh SHAP evidence for the smoothed predicted class.
         x_curr = x_scaled[0:1]
         x_curr_raw = x_batch[0:1]
 
@@ -537,6 +575,10 @@ def _apply_probability_smoothing(
         3,
     )
 
+
+# ============================================================
+# FAULT SIMULATION ENDPOINT
+# ============================================================
 
 @router.post(
     "/simulate/{fault_id}",
@@ -736,7 +778,6 @@ def simulate_fault(
         sensor_cols=predictor.sensor_cols,
     )
 
-    # Collect trend snippets for key driving sensors.
     candidate_tags: list[str] = []
 
     if analysis["first_triggered_tag"]:
@@ -787,6 +828,10 @@ def simulate_fault(
         sensor_trends=sensor_trends,
     )
 
+
+# ============================================================
+# EXISTING PRODUCTION ANALYZE ENDPOINT
+# ============================================================
 
 @router.post(
     "/analyze",
@@ -853,6 +898,10 @@ def analyze_window(
 
     return AnalyzeResponse(**analysis)
 
+
+# ============================================================
+# PLANT MANAGEMENT HELPERS
+# ============================================================
 
 def _get_tep_artifacts_dir(request: Request) -> Path:
     """Resolve default TEP artifacts directory from app.state."""
@@ -943,6 +992,10 @@ def _read_plant_info(
         window_size=window_size,
     )
 
+
+# ============================================================
+# PLANT ENDPOINTS
+# ============================================================
 
 @router.get(
     "/plants",
@@ -1108,6 +1161,10 @@ def activate_plant(
     )
 
 
+# ============================================================
+# FEEDBACK HELPERS
+# ============================================================
+
 def _get_feedback_log_path(request: Request) -> Path:
     """Resolve feedback JSONL log path from app.state with safe default."""
 
@@ -1165,6 +1222,10 @@ def _summarize_feedback_counts(
 
     return total, confirmed, rejected
 
+
+# ============================================================
+# FEEDBACK ENDPOINTS
+# ============================================================
 
 @router.post(
     "/feedback",
@@ -1271,3 +1332,112 @@ def get_feedback_summary(
         rejected_count=rejected,
         recent_entries=entries[-10:],
     )
+
+
+# ============================================================
+# EXPERIMENTAL MACHINE LEARNING ENDPOINTS
+# ============================================================
+
+@router.get("/ml/status")
+def experimental_ml_status(request: Request):
+    """Return experimental ML model availability and metadata."""
+
+    experimental_ml = _get_experimental_ml(request)
+
+    return {
+        "status": "available",
+        **experimental_ml.get_status(),
+    }
+
+
+@router.post("/ml/anomaly")
+async def detect_ml_anomalies(
+    request: Request,
+    payload: AnalyzeRequest | list[dict[str, float]] = Body(...),
+):
+    """
+    Detect process anomalies using Isolation Forest and PCA.
+
+    Accepts the same sensor-window payload format as /analyze.
+    """
+
+    experimental_ml = _get_experimental_ml(request)
+
+    rows = (
+        payload.window
+        if isinstance(payload, AnalyzeRequest)
+        else payload
+    )
+
+    if len(rows) < experimental_ml.window_size:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"At least {experimental_ml.window_size} "
+                f"sensor rows are required. Got {len(rows)}."
+            ),
+        )
+
+    try:
+        results = await run_in_threadpool(
+            experimental_ml.detect_anomalies,
+            rows,
+        )
+
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        "status": "success",
+        "models": results,
+    }
+
+
+@router.post("/ml/classify")
+async def classify_ml_faults(
+    request: Request,
+    payload: AnalyzeRequest | list[dict[str, float]] = Body(...),
+):
+    """
+    Classify industrial faults using Random Forest and XGBoost.
+
+    Returns predicted fault IDs, confidence scores,
+    and probability rankings.
+    """
+
+    experimental_ml = _get_experimental_ml(request)
+
+    rows = (
+        payload.window
+        if isinstance(payload, AnalyzeRequest)
+        else payload
+    )
+
+    if len(rows) < experimental_ml.window_size:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"At least {experimental_ml.window_size} "
+                f"sensor rows are required. Got {len(rows)}."
+            ),
+        )
+
+    try:
+        results = await run_in_threadpool(
+            experimental_ml.classify_faults,
+            rows,
+        )
+
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        "status": "success",
+        "models": results,
+    }
