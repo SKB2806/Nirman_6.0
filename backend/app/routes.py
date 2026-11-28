@@ -33,6 +33,7 @@ from app.config import (
 )
 from app.schemas import (
     ActivatePlantResponse,
+    AlarmLogAnalyzeResponse,
     AnalyzeRequest,
     AnalyzeResponse,
     FaultCatalogItem,
@@ -48,6 +49,7 @@ from app.schemas import (
     SimulateResponse,
 )
 from app.services.alarm_engine import consolidate_alarm_flood
+from app.services.alarm_log import consolidate_alarm_log
 from app.services.causality import compute_causal_links
 from app.services.features import extract_single_window
 from app.services.playbooks import get_playbook
@@ -60,6 +62,8 @@ from training.retrain_custom import train_custom_plant_csv, validate_plant_id
 
 
 router = APIRouter(tags=["AlarmSense API v1"])
+
+MAX_ALARM_LOG_BYTES = 25 * 1024 * 1024
 
 
 # ============================================================
@@ -1332,112 +1336,3 @@ def get_feedback_summary(
         rejected_count=rejected,
         recent_entries=entries[-10:],
     )
-
-
-# ============================================================
-# EXPERIMENTAL MACHINE LEARNING ENDPOINTS
-# ============================================================
-
-@router.get("/ml/status")
-def experimental_ml_status(request: Request):
-    """Return experimental ML model availability and metadata."""
-
-    experimental_ml = _get_experimental_ml(request)
-
-    return {
-        "status": "available",
-        **experimental_ml.get_status(),
-    }
-
-
-@router.post("/ml/anomaly")
-async def detect_ml_anomalies(
-    request: Request,
-    payload: AnalyzeRequest | list[dict[str, float]] = Body(...),
-):
-    """
-    Detect process anomalies using Isolation Forest and PCA.
-
-    Accepts the same sensor-window payload format as /analyze.
-    """
-
-    experimental_ml = _get_experimental_ml(request)
-
-    rows = (
-        payload.window
-        if isinstance(payload, AnalyzeRequest)
-        else payload
-    )
-
-    if len(rows) < experimental_ml.window_size:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                f"At least {experimental_ml.window_size} "
-                f"sensor rows are required. Got {len(rows)}."
-            ),
-        )
-
-    try:
-        results = await run_in_threadpool(
-            experimental_ml.detect_anomalies,
-            rows,
-        )
-
-    except (ValueError, KeyError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
-        ) from exc
-
-    return {
-        "status": "success",
-        "models": results,
-    }
-
-
-@router.post("/ml/classify")
-async def classify_ml_faults(
-    request: Request,
-    payload: AnalyzeRequest | list[dict[str, float]] = Body(...),
-):
-    """
-    Classify industrial faults using Random Forest and XGBoost.
-
-    Returns predicted fault IDs, confidence scores,
-    and probability rankings.
-    """
-
-    experimental_ml = _get_experimental_ml(request)
-
-    rows = (
-        payload.window
-        if isinstance(payload, AnalyzeRequest)
-        else payload
-    )
-
-    if len(rows) < experimental_ml.window_size:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                f"At least {experimental_ml.window_size} "
-                f"sensor rows are required. Got {len(rows)}."
-            ),
-        )
-
-    try:
-        results = await run_in_threadpool(
-            experimental_ml.classify_faults,
-            rows,
-        )
-
-    except (ValueError, KeyError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
-        ) from exc
-
-    return {
-        "status": "success",
-        "models": results,
-    }
